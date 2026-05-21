@@ -1,0 +1,33 @@
+docker compose --profile cli up -d
+
+docker compose --profile viz up -d
+    ```
+*   **Jika ingin menjalankan KEDUANYA sekaligus:**
+    
+```bash
+    docker compose --profile cli --profile viz up -d
+    ```
+
+---
+
+### Solusi 2: Hapus Bagian `profiles` (Jika Ingin Langsung Jalan)
+Jika kamu ingin mengetik `docker compose up -d` langsung jalan tanpa ribet mengetik nama profil, kamu cukup hapus baris `profiles:` dari file `docker-compose.yml` kamu. 
+
+Ubah isi file kamu menjadi seperti ini:
+
+```yaml
+services:
+  cli:
+    build: .
+    volumes:
+      - ./data:/data
+    working_dir: /data
+    entrypoint: ["python", "/app/ofdm_qam64.py"]
+    command: ["test"]
+
+  viz:
+    image: nginx:alpine
+    ports:
+      - "8080:80"
+    volumes:
+      - ./ofdm_qam64_visualizer.html:/usr/share/nginx/html/index.html:ro

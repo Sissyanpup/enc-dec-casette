@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(docker compose build *)",
+      "Bash(docker compose run *)",
+      "Bash(docker build *)",
+      "Bash(docker run *)",
+      "Bash(python3 *)",
+      "Bash(make test *)",
+      "Bash(python *)",
+      "Bash(2>&1)",
+      "Bash(pip install *)"
+    ]
+  }
+}

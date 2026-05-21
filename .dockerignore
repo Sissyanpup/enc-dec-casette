@@ -1,0 +1,6 @@
+data/
+*.wav
+*.bin
+__pycache__/
+*.pyc
+.git/

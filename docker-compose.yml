@@ -1,0 +1,15 @@
+services:
+  cli:
+    build: .
+    volumes:
+      - ./data:/data
+    working_dir: /data
+    entrypoint: ["python", "/app/ofdm_qam64.py"]
+    command: ["test"]
+
+  viz:
+    image: nginx:alpine
+    ports:
+      - "8080:80"
+    # volumes:
+    #   - ./ofdm_qam64_visualizer.html:/usr/share/nginx/html/index.html:ro

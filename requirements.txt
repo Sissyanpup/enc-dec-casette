@@ -1,0 +1,6 @@
+numpy>=1.21.0
+scipy>=1.7.0
+reedsolo>=1.5.4
+sounddevice>=0.4.4
+soundfile>=0.10.3
+ 

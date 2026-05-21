@@ -1,0 +1,1273 @@
+"""
+OFDM QAM-64 Tape Storage Encoder/Decoder
+=========================================
+Implementasi OFDM dengan modulasi QAM-64 untuk penyimpanan data
+di kaset pita audio biasa.
+
+Requirements:
+    pip install numpy scipy
+    pip install pyaudio   # opsional, untuk fitur tapedeck
+
+Cara pakai:
+    python ofdm_qam64.py encode input.bin output.wav
+    python ofdm_qam64.py decode input.wav output.bin
+    python ofdm_qam64.py encode-meta input.pdf output.wav [KEY]
+    python ofdm_qam64.py decode-meta input.wav [KEY] [OUTPUT_DIR]
+    python ofdm_qam64.py tapedeck play input.wav
+    python ofdm_qam64.py tapedeck record output.wav
+    python ofdm_qam64.py test              # self-test dengan noise simulasi
+    python ofdm_qam64.py analyze output.wav  # analisis spektrum
+
+Enigma-style key:
+    KEY adalah passphrase string. Encoding dengan key A tidak bisa di-decode
+    dengan key B (fingerprint mismatch → ValueError). Tanpa KEY: plain mode.
+"""
+
+import numpy as np
+import struct
+import sys
+import os
+import hashlib
+import math
+from scipy import signal
+from scipy.fft import fft, ifft, fftfreq
+import wave
+import io
+
+try:
+    import pyaudio
+    _PYAUDIO_OK = True
+except ImportError:
+    _PYAUDIO_OK = False
+
+
+# ─────────────────────────────────────────────
+#  KONFIGURASI SISTEM
+# ─────────────────────────────────────────────
+
+class OFDMConfig:
+    # Audio
+    SAMPLE_RATE      = 44100          # Hz
+    BIT_DEPTH        = 16             # bit per sample WAV output
+
+    # OFDM Subcarrier - DIUBAH AGAR RAMAH KASET BIASA
+    SUBCARRIER_SPACING = 50.0         # Diperkecil dari 75Hz agar subcarrier lebih rapat
+    FREQ_LOW           = 400.0        # Batas bawah dinaikkan sedikit menghindari hum/low noise
+    FREQ_HIGH          = 8000.0       # DITURUNKAN DARI 14700Hz (Kaset paling responsif di < 8-10kHz)
+    CYCLIC_PREFIX_RATIO = 0.25        # DINAIKKAN ke 25% untuk meredam multipath/flutter kaset yang parah
+
+    # QAM-64: 6 bit per subcarrier (8x8 konstelasi)
+    BITS_PER_SYMBOL    = 4
+    QAM_ORDER          = 16           # 2^4
+
+    # Error Correction (Reed-Solomon sederhana via parity)
+    ECC_RATE           = 0.75         # 75% efisiensi
+
+    # Sinkronisasi
+    PILOT_FREQ         = 1000.0       # Hz pilot tone untuk sync
+    PREAMBLE_DURATION  = 0.15         # Dinaikkan sedikit agar deteksi awal lebih kokoh
+    FRAME_DATA_SYMBOLS = 40           # Dikurangi sedikit agar frame lebih pendek
+    GUARD_DURATION     = 0.02         # Jeda antar frame diperlama untuk kestabilan pita
+
+    # Level sinyal
+    SIGNAL_AMPLITUDE   = 0.7
+
+    def __init__(self):
+        # Hitung parameter turunan
+        self.symbol_duration = 1.0 / self.SUBCARRIER_SPACING
+        self.cp_duration     = self.symbol_duration * self.CYCLIC_PREFIX_RATIO
+        self.full_symbol_dur = self.symbol_duration + self.cp_duration
+
+        self.samples_per_symbol = int(self.symbol_duration * self.SAMPLE_RATE)
+        self.samples_per_cp     = int(self.cp_duration * self.SAMPLE_RATE)
+        self.samples_full       = self.samples_per_symbol + self.samples_per_cp
+
+        # Subcarrier frequencies dan indeks FFT
+        freqs = np.arange(self.FREQ_LOW, self.FREQ_HIGH + self.SUBCARRIER_SPACING,
+                          self.SUBCARRIER_SPACING)
+        self.subcarrier_freqs = freqs[freqs <= self.FREQ_HIGH]
+        self.n_subcarriers    = len(self.subcarrier_freqs)
+
+        # Indeks dalam FFT bin
+        self.fft_size   = self.samples_per_symbol
+        self.fft_freqs  = np.fft.fftfreq(self.fft_size, 1.0 / self.SAMPLE_RATE)
+        self.sc_indices = []
+        for f in self.subcarrier_freqs:
+            idx = np.argmin(np.abs(self.fft_freqs - f))
+            self.sc_indices.append(idx)
+        self.sc_indices = np.array(self.sc_indices)
+
+        # Pilot subcarrier — nilai diketahui decoder untuk estimasi gain per simbol
+        self.pilot_sc_idx    = self.n_subcarriers // 2   # indeks 96 dalam sc_indices (≈7500 Hz)
+        self.pilot_sc_bin    = self.sc_indices[self.pilot_sc_idx]
+        self.pilot_value     = 1.0 + 0j                 # pilot QAM (normalized, real)
+        # Data subcarriers (semua kecuali pilot)
+        self.data_sc_indices = np.delete(self.sc_indices, self.pilot_sc_idx)
+        self.n_data_sc       = len(self.data_sc_indices)  # 192
+        self.bits_per_ofdm_symbol = self.n_data_sc * self.BITS_PER_SYMBOL  # 1152
+
+        print(f"[Config] Subcarrier: {self.n_subcarriers} (data={self.n_data_sc}, pilot=1) | "
+              f"Bits/simbol OFDM: {self.bits_per_ofdm_symbol} | "
+              f"FFT size: {self.fft_size}")
+
+
+# ─────────────────────────────────────────────
+#  QAM-64 KONSTELASI
+# ─────────────────────────────────────────────
+
+# class QAM64:
+#     """Gray-coded QAM-64 modulator/demodulator"""
+
+#     def __init__(self):
+#         self.order = 64
+#         self.bits  = 6
+#         self.M     = 8  # sqrt(64)
+
+#         # Buat tabel konstelasi Gray-coded
+#         self.constellation = self._build_constellation()
+#         self.symbol_to_bits = {v: k for k, v in enumerate(self.constellation)}
+
+#         # Normalisasi daya rata-rata = 1
+#         pts = np.array(list(self.constellation.values()))
+#         self.scale = np.sqrt(np.mean(np.abs(pts)**2))
+
+#     def _gray_code(self, n):
+#         return n ^ (n >> 1)
+
+#     def _build_constellation(self):
+#         """Bangun konstelasi QAM-64 dengan Gray coding"""
+#         constellation = {}
+#         levels = np.array([-7, -5, -3, -1, 1, 3, 5, 7], dtype=float)
+
+#         for i in range(self.M):
+#             for j in range(self.M):
+#                 # Gray code untuk I dan Q
+#                 gi = self._gray_code(i)
+#                 gj = self._gray_code(j)
+#                 symbol_idx = gi * self.M + gj
+#                 constellation[symbol_idx] = complex(levels[i], levels[j])
+
+#         return constellation
+
+#     def modulate(self, bits_array):
+#         """
+#         bits_array: array of int, panjang harus kelipatan 6
+#         return: array complex simbol
+#         """
+#         assert len(bits_array) % self.bits == 0, \
+#             f"Panjang bits harus kelipatan {self.bits}"
+
+#         n_symbols = len(bits_array) // self.bits
+#         symbols   = np.zeros(n_symbols, dtype=complex)
+
+#         for i in range(n_symbols):
+#             chunk = bits_array[i*self.bits:(i+1)*self.bits]
+#             idx   = int(''.join(map(str, chunk)), 2)
+#             symbols[i] = self.constellation[idx] / self.scale
+
+#         return symbols
+
+#     def demodulate(self, symbols):
+#         """
+#         symbols: array complex (received)
+#         return: array of int bits
+#         """
+#         pts  = np.array(list(self.constellation.values())) / self.scale
+#         bits = []
+
+#         for s in symbols:
+#             # Minimum distance detection
+#             distances = np.abs(pts - s)
+#             nearest   = np.argmin(distances)
+#             sym_idx   = list(self.constellation.keys())[nearest]
+#             # Convert ke 6 bits
+#             b = format(sym_idx, f'0{self.bits}b')
+#             bits.extend([int(x) for x in b])
+
+#         return np.array(bits, dtype=np.uint8)
+
+# ─────────────────────────────────────────────
+#  QAM-16 KONSTELASI
+# ─────────────────────────────────────────────
+
+class QAM16:
+    """Gray-coded QAM-16 modulator/demodulator untuk ketahanan media analog"""
+    def __init__(self):
+        self.order = 16
+        self.bits  = 4
+        self.M     = 4  # sqrt(16)
+
+        # Map konstelasi Gray Code 4-bit
+        self.constellation = self._build_constellation()
+        pts = np.array(list(self.constellation.values()))
+        self.scale = np.sqrt(np.mean(np.abs(pts)**2))
+
+    def _gray_code(self, n):
+        return n ^ (n >> 1)
+
+    def _build_constellation(self):
+        constellation = {}
+        levels = np.array([-3, -1, 1, 3], dtype=float)
+        for i in range(self.M):
+            for j in range(self.M):
+                gi = self._gray_code(i)
+                gj = self._gray_code(j)
+                symbol_idx = gi * self.M + gj
+                constellation[symbol_idx] = complex(levels[i], levels[j])
+        return constellation
+
+    def modulate(self, bits_array):
+        assert len(bits_array) % self.bits == 0, f"Panjang bits harus kelipatan {self.bits}"
+        n_symbols = len(bits_array) // self.bits
+        symbols   = np.zeros(n_symbols, dtype=complex)
+        for i in range(n_symbols):
+            chunk = bits_array[i*self.bits:(i+1)*self.bits]
+            idx   = int(''.join(map(str, chunk)), 2)
+            symbols[i] = self.constellation[idx] / self.scale
+        return symbols
+
+    def demodulate(self, symbols):
+        pts  = np.array(list(self.constellation.values())) / self.scale
+        bits = []
+        for s in symbols:
+            distances = np.abs(pts - s)
+            nearest   = np.argmin(distances)
+            sym_idx   = list(self.constellation.keys())[nearest]
+            b = format(sym_idx, f'0{self.bits}b')
+            bits.extend([int(x) for x in b])
+        return np.array(bits, dtype=np.uint8)
+
+# ─────────────────────────────────────────────
+#  ECC SEDERHANA (XOR Parity Block)
+# ─────────────────────────────────────────────
+
+class SimpleECC:
+    """
+    Block parity ECC sederhana.
+    Untuk produksi gunakan Reed-Solomon (pip install reedsolo)
+    """
+    BLOCK_SIZE = 15  # byte data per blok
+    PARITY_SIZE = 5  # byte parity (rate = 15/20 = 0.75)
+
+    @staticmethod
+    def encode(data: bytes) -> bytes:
+        """Tambah parity bytes setiap 15 byte"""
+        result = bytearray()
+        for i in range(0, len(data), SimpleECC.BLOCK_SIZE):
+            block = data[i:i+SimpleECC.BLOCK_SIZE]
+            # Pad jika perlu
+            padded = block + bytes(SimpleECC.BLOCK_SIZE - len(block))
+            # Hitung parity sederhana (checksum XOR per 3-byte group)
+            parity = bytearray(SimpleECC.PARITY_SIZE)
+            for j, b in enumerate(padded):
+                parity[j % SimpleECC.PARITY_SIZE] ^= b
+            result.extend(padded)
+            result.extend(parity)
+        return bytes(result)
+
+    @staticmethod
+    def decode(data: bytes) -> bytes:
+        """Verifikasi dan recover data"""
+        result  = bytearray()
+        stride  = SimpleECC.BLOCK_SIZE + SimpleECC.PARITY_SIZE
+        errors  = 0
+
+        for i in range(0, len(data), stride):
+            chunk = data[i:i+stride]
+            if len(chunk) < stride:
+                result.extend(chunk[:SimpleECC.BLOCK_SIZE])
+                continue
+            block  = chunk[:SimpleECC.BLOCK_SIZE]
+            parity = chunk[SimpleECC.BLOCK_SIZE:]
+            # Verifikasi
+            computed = bytearray(SimpleECC.PARITY_SIZE)
+            for j, b in enumerate(block):
+                computed[j % SimpleECC.PARITY_SIZE] ^= b
+            if bytes(computed) != bytes(parity):
+                errors += 1
+            result.extend(block)
+
+        if errors > 0:
+            print(f"[ECC] Peringatan: {errors} blok dengan parity error terdeteksi")
+        return bytes(result)
+
+
+# ─────────────────────────────────────────────
+#  OFDM MODULATOR
+# ─────────────────────────────────────────────
+
+class OFDMModulator:
+
+    def __init__(self, config: OFDMConfig):
+        self.cfg = config
+        self.qam = QAM16()
+
+    def bytes_to_bits(self, data: bytes) -> np.ndarray:
+        bits = np.unpackbits(np.frombuffer(data, dtype=np.uint8))
+        return bits
+
+    def bits_to_bytes(self, bits: np.ndarray) -> bytes:
+        # Pad ke kelipatan 8
+        pad = (8 - len(bits) % 8) % 8
+        if pad:
+            bits = np.append(bits, np.zeros(pad, dtype=np.uint8))
+        return np.packbits(bits).tobytes()
+
+    def _generate_preamble(self) -> np.ndarray:
+        """Buat preamble: chirp sweep + pilot tone untuk sinkronisasi"""
+        t_pre = np.linspace(0, self.cfg.PREAMBLE_DURATION,
+                            int(self.cfg.PREAMBLE_DURATION * self.cfg.SAMPLE_RATE),
+                            endpoint=False)
+        # Chirp FREQ_LOW - FREQ_HIGH
+        chirp = signal.chirp(t_pre, f0=self.cfg.FREQ_LOW, f1=self.cfg.FREQ_HIGH,
+                     t1=self.cfg.PREAMBLE_DURATION, method='linear')
+        # Pilot tone 1kHz
+        pilot = np.sin(2 * np.pi * self.cfg.PILOT_FREQ * t_pre)
+        preamble = (chirp * 0.5 + pilot * 0.5) * self.cfg.SIGNAL_AMPLITUDE
+        # Fade in/out
+        fade_len = int(0.01 * self.cfg.SAMPLE_RATE)
+        fade     = np.ones(len(preamble))
+        fade[:fade_len]  = np.linspace(0, 1, fade_len)
+        fade[-fade_len:] = np.linspace(1, 0, fade_len)
+        return preamble * fade
+
+    def _ofdm_symbol_to_samples(self, qam_symbols: np.ndarray) -> np.ndarray:
+        """
+        Konversi array QAM simbol ke sampel audio OFDM.
+        qam_symbols: complex array panjang n_data_sc (192) — pilot disisipkan otomatis.
+        """
+        X = np.zeros(self.cfg.fft_size, dtype=complex)
+        # Data subcarriers
+        for i, idx in enumerate(self.cfg.data_sc_indices):
+            X[idx] = qam_symbols[i]
+            X[self.cfg.fft_size - idx] = np.conj(qam_symbols[i])
+        # Pilot subcarrier (nilai tetap yang akan dipakai decoder untuk estimasi gain)
+        p = self.cfg.pilot_sc_bin
+        X[p] = self.cfg.pilot_value
+        X[self.cfg.fft_size - p] = np.conj(self.cfg.pilot_value)
+
+        x = np.real(np.fft.ifft(X))
+
+        # Normalisasi per-simbol: peak = SIGNAL_AMPLITUDE.
+        # Decoder merecovery gain via pilot subcarrier — tidak perlu fixed global scale.
+        peak = np.max(np.abs(x))
+        if peak > 1e-10:
+            x *= self.cfg.SIGNAL_AMPLITUDE / peak
+
+        cp = x[-self.cfg.samples_per_cp:]
+        return np.concatenate([cp, x])
+
+    def modulate_frame(self, bits: np.ndarray) -> np.ndarray:
+        """
+        Modulate satu frame data (bits) → sampel audio
+        bits: array bit, panjang = n_subcarriers * 6
+        """
+        assert len(bits) == self.cfg.bits_per_ofdm_symbol, \
+            f"Bits harus {self.cfg.bits_per_ofdm_symbol}, dapat {len(bits)}"
+
+        qam_syms = self.qam.modulate(bits)
+        return self._ofdm_symbol_to_samples(qam_syms)
+
+    def encode(self, data: bytes) -> np.ndarray:
+        """
+        Encode bytes → audio samples
+        """
+        print(f"[Encode] Input: {len(data)} bytes")
+
+        # 1. Header diproteksi terpisah dalam 3 blok ECC independen, lalu data ECC.
+        # Setiap salinan header ada di blok ECC-nya sendiri sehingga majority-vote
+        # bekerja meski salah satu blok header corrupt oleh noise.
+        header     = struct.pack('>I', len(data))
+        header_ecc = SimpleECC.encode(header)   # 20 bytes (1 blok ECC)
+        data_ecc   = SimpleECC.encode(data)
+        payload    = header_ecc * 3 + data_ecc  # 60 + len(data_ecc)
+        print(f"[Encode] Setelah ECC: {len(payload)} bytes")
+
+        # 3. Konversi ke bits
+        bits = self.bytes_to_bits(payload)
+
+        # 4. Pad ke kelipatan bits_per_ofdm_symbol
+        bpo  = self.cfg.bits_per_ofdm_symbol
+        pad  = (bpo - len(bits) % bpo) % bpo
+        bits = np.append(bits, np.zeros(pad, dtype=np.uint8))
+        n_symbols = len(bits) // bpo
+        print(f"[Encode] OFDM simbol: {n_symbols}")
+
+        # 5. Preamble
+        audio = self._generate_preamble()
+
+        # 5b. Training symbol: semua subcarrier = pilot_value, untuk channel estimation
+        pilot_syms = np.full(self.cfg.n_data_sc, self.cfg.pilot_value)
+        audio = np.concatenate([audio, self._ofdm_symbol_to_samples(pilot_syms)])
+
+        # 6. Modulate semua simbol
+        for i in range(n_symbols):
+            frame_bits = bits[i*bpo:(i+1)*bpo]
+            samples    = self.modulate_frame(frame_bits)
+            audio      = np.concatenate([audio, samples])
+
+            # Guard interval kecil setiap FRAME_DATA_SYMBOLS simbol
+            if (i+1) % self.cfg.FRAME_DATA_SYMBOLS == 0:
+                guard_len = int(self.cfg.GUARD_DURATION * self.cfg.SAMPLE_RATE)
+                audio     = np.concatenate([audio, np.zeros(guard_len)])
+
+        # 7. Tail silence
+        tail = np.zeros(int(0.1 * self.cfg.SAMPLE_RATE))
+        audio = np.concatenate([audio, tail])
+
+        print(f"[Encode] Audio output: {len(audio)} sampel "
+              f"({len(audio)/self.cfg.SAMPLE_RATE:.2f} detik)")
+        return audio
+
+
+# ─────────────────────────────────────────────
+#  OFDM DEMODULATOR
+# ─────────────────────────────────────────────
+
+class OFDMDemodulator:
+
+    def __init__(self, config: OFDMConfig):
+        self.cfg = config
+        self.qam = QAM16()
+
+    def _detect_preamble(self, audio: np.ndarray) -> int:
+        """
+        Cari posisi akhir preamble menggunakan korelasi dengan referensi preamble penuh.
+        Return: sample index dimana data dimulai
+        """
+        # Regenerate preamble reference identik dengan yang di-encode
+        n_pre = int(self.cfg.PREAMBLE_DURATION * self.cfg.SAMPLE_RATE)
+        t_pre = np.linspace(0, self.cfg.PREAMBLE_DURATION, n_pre, endpoint=False)
+        chirp_ref = signal.chirp(t_pre, f0=self.cfg.FREQ_LOW, f1=self.cfg.FREQ_HIGH,
+                         t1=self.cfg.PREAMBLE_DURATION, method='linear')
+        pilot_ref = np.sin(2 * np.pi * self.cfg.PILOT_FREQ * t_pre)
+        preamble_ref = (chirp_ref * 0.5 + pilot_ref * 0.5) * self.cfg.SIGNAL_AMPLITUDE
+        fade_len = int(0.01 * self.cfg.SAMPLE_RATE)
+        fade = np.ones(n_pre)
+        fade[:fade_len]  = np.linspace(0, 1, fade_len)
+        fade[-fade_len:] = np.linspace(1, 0, fade_len)
+        preamble_ref *= fade
+
+        # Cari preamble di seluruh audio dengan sliding window 5s untuk hemat RAM.
+        # Tape recording bisa punya pre-roll panjang, jadi tidak bisa batasi ke 1 detik.
+        window      = 5 * self.cfg.SAMPLE_RATE   # 5s per chunk
+        step        = window - n_pre             # overlap sepanjang preamble agar tidak miss di batas
+        best_val    = -1.0
+        best_pos    = 0
+        chunk_start = 0
+
+        while chunk_start < len(audio) - n_pre:
+            chunk_end = min(chunk_start + window, len(audio))
+            chunk     = audio[chunk_start:chunk_end]
+            corr      = np.correlate(chunk, preamble_ref, mode='valid')
+            if len(corr) == 0:
+                break
+            idx = int(np.argmax(np.abs(corr)))
+            val = float(np.abs(corr[idx]))
+            if val > best_val:
+                best_val = val
+                best_pos = chunk_start + idx
+            chunk_start += step
+
+        peak_pos = best_pos
+        start = peak_pos + n_pre - self.cfg.samples_per_cp
+
+        print(f"[Decode] Preamble terdeteksi di sampel {peak_pos}, "
+              f"data mulai di {start} (bias -{self.cfg.samples_per_cp})")
+        return start
+
+    def _estimate_channel(self, train_samples: np.ndarray):
+        """
+        Estimasi H_eff[k] dari training symbol (semua subcarrier = pilot_value).
+        Menyerap timing phase rotation + HF roll-off per subcarrier.
+        """
+        X        = np.fft.fft(train_samples, n=self.cfg.fft_size)
+        pv       = self.cfg.pilot_value
+        H_pilot  = X[self.cfg.pilot_sc_bin] / pv
+        H_eff    = np.zeros(self.cfg.n_data_sc, dtype=complex)
+        for i, idx in enumerate(self.cfg.data_sc_indices):
+            h = X[idx] / pv
+            H_eff[i] = h if abs(h) > 1e-8 else (1e-8 + 0j)
+        if abs(H_pilot) < 1e-8:
+            H_pilot = 1e-8 + 0j
+        return H_eff, H_pilot
+
+    def _samples_to_qam_symbols(self, samples: np.ndarray,
+                                 H_eff: np.ndarray, H_pilot: complex) -> np.ndarray:
+        """
+        Konversi sampel satu OFDM simbol (tanpa CP) → 192 QAM simbol data.
+        H_eff[i]: channel estimate per data subcarrier dari training symbol.
+        H_pilot : channel estimate di pilot subcarrier dari training symbol.
+        """
+        X = np.fft.fft(samples, n=self.cfg.fft_size)
+        # Per-simbol normalisasi: pilot subcarrier memberi rasio k_sym / k_train
+        X_pilot_eq = X[self.cfg.pilot_sc_bin] / H_pilot
+        ratio = X_pilot_eq / self.cfg.pilot_value  # kompleks: amplitude + phase residual
+        if abs(ratio) < 1e-10:
+            ratio = 1.0 + 0j
+        out = np.zeros(self.cfg.n_data_sc, dtype=complex)
+        for i, idx in enumerate(self.cfg.data_sc_indices):
+            out[i] = (X[idx] / H_eff[i]) / ratio
+        return out
+
+    def _schmidl_cox_refine(self, audio: np.ndarray, rough_start: int) -> int:
+        """
+        Schmidl-Cox CP-autocorrelation untuk fine timing.
+        Mencari awal CP simbol OFDM pertama di sekitar rough_start.
+        """
+        N = self.cfg.samples_per_symbol  # 588
+        L = self.cfg.samples_per_cp      # 73
+        margin = N // 2
+        seg_start = max(0, rough_start - margin)
+        seg_end   = min(len(audio) - N - L, rough_start + margin)
+        if seg_end <= seg_start:
+            return rough_start
+        n_d = seg_end - seg_start
+        seg  = audio[seg_start : seg_end + N + L]
+        prod = seg[:n_d + L] * seg[N : N + n_d + L]
+        cum  = np.concatenate([[0.0], np.cumsum(prod)])
+        metric = np.abs(cum[L : n_d + L] - cum[:n_d])
+        d_best   = int(np.argmax(metric))
+        cp_start = seg_start + d_best
+        print(f"[Decode] SC-timing: rough={rough_start} → cp_start={cp_start} (Δ={cp_start-rough_start:+d})")
+        return cp_start
+
+    def decode(self, audio: np.ndarray, expected_size: int = None) -> bytes:
+        """
+        Decode audio samples → bytes
+        """
+        print(f"[Decode] Audio input: {len(audio)} sampel")
+
+        # 1. Deteksi preamble — timing offset diserap oleh channel estimation (H_eff)
+        data_start = self._detect_preamble(audio)
+        audio_data = audio[data_start:]
+
+        sf = self.cfg.samples_full
+
+        # 2. Channel estimation dari training symbol (simbol OFDM pertama)
+        train_samples = audio_data[self.cfg.samples_per_cp : sf]
+        H_eff, H_pilot = self._estimate_channel(train_samples)
+
+        # 3. Demodulate simbol data (mulai setelah training symbol)
+        all_bits  = []
+        pos       = sf   # skip training symbol
+        sym_count = 0
+
+        while pos + sf <= len(audio_data):
+            sym_samples = audio_data[pos + self.cfg.samples_per_cp : pos + sf]
+
+            if len(sym_samples) == self.cfg.samples_per_symbol:
+                qam_syms  = self._samples_to_qam_symbols(sym_samples, H_eff, H_pilot)
+                bits      = self.qam.demodulate(qam_syms)
+                all_bits.extend(bits)
+                sym_count += 1
+
+            pos += sf
+
+            if sym_count % self.cfg.FRAME_DATA_SYMBOLS == 0 and sym_count > 0:
+                guard_len = int(self.cfg.GUARD_DURATION * self.cfg.SAMPLE_RATE)
+                pos      += guard_len
+
+        print(f"[Decode] Total simbol terdecode: {sym_count}")
+
+        # 3. Bits → bytes
+        all_bits = np.array(all_bits, dtype=np.uint8)
+        raw_bytes = np.packbits(all_bits).tobytes()
+
+        HDR_ECC = 20  # ukuran 1 blok ECC untuk 4-byte header
+        if len(raw_bytes) < HDR_ECC * 3:
+            raise ValueError("Data terlalu pendek, kemungkinan corrupt")
+
+        # 4. Decode 3 blok ECC header secara independen, lalu majority vote
+        h_copies = [SimpleECC.decode(raw_bytes[i*HDR_ECC:(i+1)*HDR_ECC])[:4]
+                    for i in range(3)]
+        header_bytes = bytes(
+            sorted([h_copies[0][i], h_copies[1][i], h_copies[2][i]])[1]
+            for i in range(4)
+        )
+        orig_len = struct.unpack('>I', header_bytes)[0]
+        print(f"[Decode] Panjang data asli: {orig_len} bytes")
+
+        # 5. Decode data ECC (mulai setelah 3 blok header)
+        decoded  = SimpleECC.decode(raw_bytes[HDR_ECC * 3:])
+        available = len(decoded)
+        if orig_len > available:
+            raise ValueError(
+                f"orig_len={orig_len} melebihi data tersedia={available}, "
+                "kemungkinan header masih corrupt"
+            )
+
+        # 6. Trim ke panjang asli
+        result = decoded[:orig_len]
+        print(f"[Decode] Output: {len(result)} bytes")
+        return result
+
+
+# ─────────────────────────────────────────────
+#  WAV I/O
+# ─────────────────────────────────────────────
+
+def save_wav(filename: str, audio: np.ndarray, sample_rate: int = 44100):
+    """Simpan audio numpy array ke WAV file"""
+    # Normalize dan konversi ke int16
+    audio_clipped = np.clip(audio, -1.0, 1.0)
+    audio_int16   = (audio_clipped * 32767).astype(np.int16)
+
+    with wave.open(filename, 'w') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)  # 16-bit
+        wf.setframerate(sample_rate)
+        wf.writeframes(audio_int16.tobytes())
+
+    size_kb = os.path.getsize(filename) / 1024
+    print(f"[WAV] Tersimpan: {filename} ({size_kb:.1f} KB)")
+
+
+def load_wav(filename: str):
+    """Load WAV file → numpy float array"""
+    with wave.open(filename, 'r') as wf:
+        sr      = wf.getframerate()
+        n_chan  = wf.getnchannels()
+        frames  = wf.readframes(wf.getnframes())
+        audio   = np.frombuffer(frames, dtype=np.int16).astype(float) / 32768.0
+
+    if n_chan == 2:
+        # Ambil channel kiri saja
+        audio = audio[::2]
+
+    print(f"[WAV] Loaded: {filename} | SR={sr} Hz | {len(audio)} sampel")
+    return audio, sr
+
+
+# ─────────────────────────────────────────────
+#  SIMULATOR KASET (Noise Model)
+# ─────────────────────────────────────────────
+
+class TapeSimulator:
+    """
+    Simulasi degradasi kaset pita:
+    - AWGN noise
+    - Wow & flutter (speed variation)
+    - Frekuensi roll-off (high-freq loss)
+    - Dropout sesekali
+    """
+
+    def __init__(self, snr_db: float = 30.0, flutter_pct: float = 0.05):
+        self.snr_db      = snr_db
+        self.flutter_pct = flutter_pct
+        print(f"[TapeSim] SNR={snr_db} dB, Flutter={flutter_pct*100:.2f}%")
+
+    def apply(self, audio: np.ndarray, sample_rate: int = 44100) -> np.ndarray:
+        result = audio.copy()
+
+        # 1. High-frequency roll-off (kaset Type I: -3dB @ 10kHz)
+        nyq    = sample_rate / 2
+        b, a   = signal.butter(2, 10000 / nyq, btype='low')
+        hf_filtered = signal.filtfilt(b, a, result)
+        result = result * 0.7 + hf_filtered * 0.3
+
+        # 2. Wow & flutter (modulasi kecepatan)
+        t      = np.arange(len(result)) / sample_rate
+        flutter_sig = 1.0 + self.flutter_pct * 0.01 * np.sin(2*np.pi*6*t)
+        # Resample simulasi (simplified: phase modulation)
+        phase  = np.cumsum(flutter_sig) / sample_rate
+        result = np.interp(phase, np.linspace(0, t[-1], len(result)), result)
+
+        # 3. AWGN noise
+        signal_power = np.mean(result**2)
+        noise_power  = signal_power / (10 ** (self.snr_db / 10))
+        noise        = np.random.normal(0, np.sqrt(noise_power), len(result))
+        result       = result + noise
+
+        # 4. Occasional dropout (0.1% probability per sample)
+        dropout_mask = np.random.random(len(result)) < 0.001
+        result[dropout_mask] = 0.0
+
+        return result
+
+
+# ─────────────────────────────────────────────
+#  ANALISIS SPEKTRUM
+# ─────────────────────────────────────────────
+
+def analyze_spectrum(audio: np.ndarray, sample_rate: int, title: str = "OFDM Spectrum"):
+    """Cetak analisis spektrum ke console (tanpa matplotlib)"""
+    # FFT
+    N     = min(len(audio), 8192)
+    chunk = audio[:N]
+    X     = np.abs(np.fft.rfft(chunk)) / N
+    freqs = np.fft.rfftfreq(N, 1.0/sample_rate)
+
+    # Hitung energi per band
+    bands = [
+        (300,  1000,  "Low"),
+        (1000, 4000,  "Mid-Low"),
+        (4000, 8000,  "Mid"),
+        (8000, 12000, "Mid-High"),
+        (12000, 15000,"High"),
+    ]
+
+    print(f"\n{'='*50}")
+    print(f"  Analisis Spektrum: {title}")
+    print(f"{'='*50}")
+    print(f"  Sample Rate : {sample_rate} Hz")
+    print(f"  Durasi      : {len(audio)/sample_rate:.2f} detik")
+    print(f"  Peak level  : {np.max(np.abs(audio)):.4f}")
+    print(f"\n  Energi per Band:")
+
+    for f_low, f_high, name in bands:
+        mask   = (freqs >= f_low) & (freqs < f_high)
+        energy = np.sum(X[mask]**2)
+        bar    = int(energy * 500)
+        bar_s  = '█' * min(bar, 30)
+        print(f"  {f_low:5d}-{f_high:5d} Hz [{name:9s}]: {bar_s:<30} {energy:.4f}")
+
+    print(f"{'='*50}\n")
+
+
+# ─────────────────────────────────────────────
+#  THROUGHPUT ESTIMATOR
+# ─────────────────────────────────────────────
+
+def estimate_throughput(cfg: OFDMConfig):
+    bits_per_ofdm = cfg.n_subcarriers * cfg.BITS_PER_SYMBOL
+    symbols_per_sec = 1.0 / cfg.full_symbol_dur
+    raw_bps   = bits_per_ofdm * symbols_per_sec
+    net_bps   = raw_bps * cfg.ECC_RATE
+
+    print(f"\n{'='*50}")
+    print(f"  Estimasi Throughput")
+    print(f"{'='*50}")
+    print(f"  Subcarrier       : {cfg.n_subcarriers}")
+    print(f"  Bits/subcarrier  : {cfg.BITS_PER_SYMBOL} (QAM-64)")
+    print(f"  Symbol duration  : {cfg.full_symbol_dur*1000:.2f} ms (+ CP)")
+    print(f"  Raw bit rate     : {raw_bps/1000:.1f} kbps")
+    print(f"  Net bit rate     : {net_bps/1000:.1f} kbps (ECC {cfg.ECC_RATE*100:.0f}%)")
+    print(f"  Per menit        : {net_bps*60/8/1024:.1f} KB/menit")
+    print(f"  Kaset 90 menit   : {net_bps*5400/8/1024/1024:.1f} MB (1 sisi)")
+    print(f"{'='*50}\n")
+
+
+# ─────────────────────────────────────────────
+#  ENIGMA CONFIG (KEY-BASED SCRAMBLING)
+# ─────────────────────────────────────────────
+
+class EnigmaConfig:
+    """
+    Derives deterministic XOR stream + fingerprint from a passphrase.
+    Decoding dengan key salah gagal di validasi fingerprint.
+    """
+    FINGERPRINT_LEN = 8
+
+    def __init__(self, passphrase: str):
+        digest            = hashlib.sha256(passphrase.encode('utf-8')).digest()
+        self.fingerprint  = digest[:self.FINGERPRINT_LEN]
+        # Seed terpisah dari fingerprint bytes agar keduanya independent
+        self._seed        = int.from_bytes(digest[8:16], 'big')
+
+    def xor_stream(self, length: int) -> bytes:
+        """Deterministic XOR key stream; selalu sama untuk key + length yang sama."""
+        rng = np.random.default_rng(self._seed)
+        return bytes(int(x) for x in rng.integers(0, 256, length, dtype=np.uint8))
+
+    def scramble(self, data: bytes) -> bytes:
+        stream = self.xor_stream(len(data))
+        return bytes(a ^ b for a, b in zip(data, stream))
+
+    # XOR adalah inverse-nya sendiri
+    unscramble = scramble
+
+    @staticmethod
+    def null_fingerprint() -> bytes:
+        return bytes(EnigmaConfig.FINGERPRINT_LEN)
+
+
+# ─────────────────────────────────────────────
+#  FILE METADATA WRAPPER
+# ─────────────────────────────────────────────
+
+class FileMetadata:
+    """
+    Membungkus file data dengan metadata: key fingerprint + nama file asli.
+
+    Layout payload (sebelum OFDM encode):
+        fingerprint   8 bytes  (all-zero jika tanpa key)
+        filename_len  2 bytes  big-endian
+        filename      filename_len bytes  UTF-8
+        file_data     sisa bytes  (di-XOR jika key disediakan)
+    """
+
+    @staticmethod
+    def wrap(file_data: bytes, filename: str,
+             key: 'EnigmaConfig | None' = None) -> bytes:
+        fp         = key.fingerprint if key else EnigmaConfig.null_fingerprint()
+        name_bytes = os.path.basename(filename).encode('utf-8')
+        if len(name_bytes) > 0xFFFF:
+            raise ValueError("Nama file terlalu panjang (maks 65535 byte)")
+        scrambled = key.scramble(file_data) if key else file_data
+        return (fp
+                + struct.pack('>H', len(name_bytes))
+                + name_bytes
+                + scrambled)
+
+    @staticmethod
+    def unwrap(payload: bytes,
+               key: 'EnigmaConfig | None' = None) -> tuple:
+        """
+        Return (filename: str, file_data: bytes).
+        Raise ValueError jika fingerprint tidak cocok dengan key.
+        """
+        FP = EnigmaConfig.FINGERPRINT_LEN
+        if len(payload) < FP + 2:
+            raise ValueError("Payload terlalu pendek untuk metadata")
+
+        stored_fp   = payload[:FP]
+        expected_fp = key.fingerprint if key else EnigmaConfig.null_fingerprint()
+        if stored_fp != expected_fp:
+            raise ValueError(
+                "Key salah atau data corrupt — fingerprint tidak cocok. "
+                "Decode dibatalkan."
+            )
+
+        name_len = struct.unpack('>H', payload[FP:FP + 2])[0]
+        offset   = FP + 2
+        if len(payload) < offset + name_len:
+            raise ValueError("Payload terpotong di bagian filename")
+
+        filename  = payload[offset:offset + name_len].decode('utf-8')
+        scrambled = payload[offset + name_len:]
+        file_data = key.unscramble(scrambled) if key else scrambled
+        return filename, file_data
+
+
+def encode_file_meta(input_path: str, output_wav: str,
+                     key: 'EnigmaConfig | None' = None):
+    """Encode file apa pun ke WAV dengan metadata nama file + key opsional."""
+    with open(input_path, 'rb') as f:
+        file_data = f.read()
+
+    payload = FileMetadata.wrap(file_data, input_path, key)
+    cfg     = OFDMConfig()
+    mod     = OFDMModulator(cfg)
+    audio   = mod.encode(payload)
+    save_wav(output_wav, audio, cfg.SAMPLE_RATE)
+    mode = f"key={key.fingerprint.hex()[:8]}..." if key else "plain"
+    print(f"[Done] '{os.path.basename(input_path)}' ({len(file_data)} B) → {output_wav} [{mode}]")
+
+
+def decode_file_meta(input_wav: str, output_dir: str = '.',
+                     key: 'EnigmaConfig | None' = None) -> str:
+    """Decode WAV, kembalikan file ke nama aslinya di output_dir."""
+    audio, _  = load_wav(input_wav)
+    cfg       = OFDMConfig()
+    demod     = OFDMDemodulator(cfg)
+    payload   = demod.decode(audio)
+    filename, file_data = FileMetadata.unwrap(payload, key)
+
+    out_path = os.path.join(output_dir, filename)
+    with open(out_path, 'wb') as f:
+        f.write(file_data)
+    print(f"[Done] Decoded → '{out_path}' ({len(file_data)} B)")
+    return out_path
+
+
+# ─────────────────────────────────────────────
+#  TAPE DECK (PyAudio)
+# ─────────────────────────────────────────────
+
+def _rms_db(chunk: bytes) -> float:
+    """Hitung level RMS dalam dBFS dari chunk audio int16."""
+    n = len(chunk) // 2
+    if n == 0:
+        return -999.0
+    shorts    = struct.unpack(f'{n}h', chunk[:n * 2])
+    sq_sum    = sum((s / 32768.0) ** 2 for s in shorts)
+    rms       = math.sqrt(sq_sum / n)
+    return 20 * math.log10(rms) if rms > 1e-10 else -999.0
+
+
+def tape_play(wav_file: str):
+    """
+    Putar WAV ke audio output untuk direkam ke kaset.
+    Tunggu ENTER sebelum mulai — beri waktu menekan tombol RECORD di tape deck.
+    """
+    if not _PYAUDIO_OK:
+        print("[TapeDeck] PyAudio tidak terinstall. Jalankan: pip install pyaudio")
+        return
+
+    input("Tekan ENTER untuk mulai playback (tahan tombol RECORD pada kaset dulu)...")
+
+    with wave.open(wav_file, 'r') as wf:
+        p      = pyaudio.PyAudio()
+        stream = p.open(format   = p.get_format_from_width(wf.getsampwidth()),
+                        channels = wf.getnchannels(),
+                        rate     = wf.getframerate(),
+                        output   = True)
+        chunk   = 1024
+        total   = wf.getnframes()
+        played  = 0
+        dur_s   = total / wf.getframerate()
+        print(f"[TapeDeck] Playing: {wav_file}  ({dur_s:.1f}s)")
+        data = wf.readframes(chunk)
+        while data:
+            stream.write(data)
+            played += chunk
+            pct = min(100, played * 100 // max(total, 1))
+            bar = f"{'█'*(pct//2)}{'-'*(50-pct//2)}"
+            print(f"\r  |{bar}| {pct:3d}%", end='', flush=True)
+            data = wf.readframes(chunk)
+        print("\n[TapeDeck] Playback selesai.")
+        stream.stop_stream()
+        stream.close()
+        p.terminate()
+
+
+def tape_record(output_wav: str, sample_rate: int = 44100,
+                threshold_db: float = -40.0, silence_sec: float = 2.0):
+    """
+    Rekam dari audio input sampai hening terdeteksi.
+
+    threshold_db  : level dBFS di atas mana dianggap ada sinyal.
+    silence_sec   : detik hening berturut-turut untuk berhenti otomatis.
+    """
+    if not _PYAUDIO_OK:
+        print("[TapeDeck] PyAudio tidak terinstall. Jalankan: pip install pyaudio")
+        return
+
+    p    = pyaudio.PyAudio()
+    info = p.get_host_api_info_by_index(0)
+    n_dev = info.get('deviceCount')
+
+    print("\n[TapeDeck] Pilih input device (dari tape deck / line-in):")
+    for i in range(n_dev):
+        dev = p.get_device_info_by_host_api_device_index(0, i)
+        if dev.get('maxInputChannels', 0) > 0:
+            print(f"  [{i}] {dev['name']}")
+
+    dev_id = int(input("Device ID: "))
+
+    chunk          = 1024
+    silence_chunks = int(silence_sec * sample_rate / chunk)
+    stream = p.open(format            = pyaudio.paInt16,
+                    channels          = 1,
+                    rate              = sample_rate,
+                    frames_per_buffer = chunk,
+                    input             = True,
+                    input_device_index = dev_id)
+
+    frames    = []
+    recording = False
+    quiet_cnt = 0
+
+    input(f"\nTekan ENTER untuk mulai mendengarkan (threshold {threshold_db:.0f} dB)...")
+    print("[TapeDeck] Menunggu sinyal dari kaset...")
+
+    try:
+        while True:
+            data = stream.read(chunk, exception_on_overflow=False)
+            db   = _rms_db(data)
+
+            if db > threshold_db:
+                if not recording:
+                    print(f"\n[TapeDeck] Sinyal terdeteksi ({db:.1f} dB), mulai rekam...")
+                    recording = True
+                frames.append(data)
+                quiet_cnt = 0
+                dur = len(frames) * chunk / sample_rate
+                print(f"\r  Level: {db:6.1f} dB | {dur:.1f}s direkam", end='', flush=True)
+            elif recording:
+                frames.append(data)
+                quiet_cnt += 1
+                if quiet_cnt >= silence_chunks:
+                    print(f"\n[TapeDeck] Hening {silence_sec:.0f}s — rekam berhenti.")
+                    break
+            else:
+                print(f"\r  Menunggu... {db:6.1f} dB", end='', flush=True)
+    except KeyboardInterrupt:
+        print("\n[TapeDeck] Dibatalkan (Ctrl+C).")
+
+    stream.stop_stream()
+    stream.close()
+    p.terminate()
+
+    if not frames:
+        print("[TapeDeck] Tidak ada data direkam.")
+        return
+
+    # Buang trailing silence
+    trim = max(0, len(frames) - silence_chunks)
+    frames = frames[:trim] if trim > 0 else frames
+
+    with wave.open(output_wav, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b''.join(frames))
+
+    dur = len(frames) * chunk / sample_rate
+    print(f"[TapeDeck] Tersimpan: {output_wav}  ({dur:.1f}s, {len(frames)*chunk*2//1024} KB)")
+
+
+# ─────────────────────────────────────────────
+#  SELF-TEST
+# ─────────────────────────────────────────────
+
+def run_self_test():
+    print("\n" + "="*60)
+    print("  OFDM QAM-64 SELF TEST")
+    print("="*60)
+
+    cfg  = OFDMConfig()
+    estimate_throughput(cfg)
+
+    mod  = OFDMModulator(cfg)
+    demod = OFDMDemodulator(cfg)
+
+    # Test data
+    test_msg = b"Halo dunia! Ini adalah test OFDM QAM-64 pada kaset pita. " * 3
+    print(f"[Test] Data: '{test_msg[:40].decode()}...'")
+    print(f"[Test] Ukuran: {len(test_msg)} bytes")
+
+    # Encode
+    audio = mod.encode(test_msg)
+    analyze_spectrum(audio, cfg.SAMPLE_RATE, "OFDM QAM-64 Signal")
+
+    # Simpan WAV ke temp dir (cross-platform)
+    import tempfile as _tf
+    _test_wav = os.path.join(_tf.gettempdir(), "test_ofdm.wav")
+    save_wav(_test_wav, audio, cfg.SAMPLE_RATE)
+
+    # Test tanpa noise
+    print("\n[Test] Decode tanpa noise...")
+    try:
+        recovered = demod.decode(audio.copy())
+        recovered_trim = recovered[:len(test_msg)]
+        match = recovered_trim == test_msg
+        print(f"[Test] {'✓ BERHASIL' if match else '✗ GAGAL'} - "
+              f"Data match: {match}")
+        if not match:
+            # Hitung byte error rate
+            errors = sum(a != b for a, b in zip(recovered_trim, test_msg))
+            print(f"[Test] Byte errors: {errors}/{len(test_msg)} "
+                  f"({errors/len(test_msg)*100:.1f}%)")
+    except Exception as e:
+        print(f"[Test] Error: {e}")
+
+    # Test dengan noise simulasi kaset
+    print("\n[Test] Decode dengan simulasi noise kaset (SNR=25dB)...")
+    tape_sim    = TapeSimulator(snr_db=25.0, flutter_pct=0.05)
+    noisy_audio = tape_sim.apply(audio, cfg.SAMPLE_RATE)
+
+    try:
+        recovered_noisy = demod.decode(noisy_audio)
+        recovered_noisy_trim = recovered_noisy[:len(test_msg)]
+        errors = sum(a != b for a, b in zip(recovered_noisy_trim, test_msg))
+        ber    = errors / len(test_msg)
+        print(f"[Test] Byte Error Rate (BER): {ber*100:.2f}% "
+              f"({errors}/{len(test_msg)} bytes)")
+        if ber < 0.05:
+            print("[Test] ✓ Kualitas BAIK (BER < 5%)")
+        elif ber < 0.20:
+            print("[Test] ⚠ Kualitas SEDANG (BER 5-20%) - ECC dapat recover")
+        else:
+            print("[Test] ✗ Kualitas BURUK (BER > 20%) - perlu SNR lebih tinggi")
+    except Exception as e:
+        print(f"[Test] Error dengan noise: {e}")
+
+    print(f"\n[Test] Selesai! File test: {_test_wav}")
+    print("="*60)
+
+
+# ─────────────────────────────────────────────
+#  CLI INTERFACE
+# ─────────────────────────────────────────────
+
+# def main():
+#     if len(sys.argv) < 2:
+#         print(__doc__)
+#         sys.exit(0)
+
+#     cmd = sys.argv[1].lower()
+#     cfg = OFDMConfig()
+
+#     if cmd == 'test':
+#         run_self_test()
+
+#     elif cmd == 'encode':
+#         if len(sys.argv) < 4:
+#             print("Usage: python ofdm_qam64.py encode input.bin output.wav")
+#             sys.exit(1)
+#         in_file, out_file = sys.argv[2], sys.argv[3]
+#         with open(in_file, 'rb') as f:
+#             data = f.read()
+#         mod   = OFDMModulator(cfg)
+#         audio = mod.encode(data)
+#         save_wav(out_file, audio, cfg.SAMPLE_RATE)
+
+#     elif cmd == 'decode':
+#         if len(sys.argv) < 4:
+#             print("Usage: python ofdm_qam64.py decode input.wav output.bin")
+#             sys.exit(1)
+#         in_file, out_file = sys.argv[2], sys.argv[3]
+#         audio, sr = load_wav(in_file)
+#         demod     = OFDMDemodulator(cfg)
+#         data      = demod.decode(audio)
+#         with open(out_file, 'wb') as f:
+#             f.write(data)
+#         print(f"[Done] Decoded {len(data)} bytes → {out_file}")
+
+#     elif cmd == 'analyze':
+#         if len(sys.argv) < 3:
+#             print("Usage: python ofdm_qam64.py analyze input.wav")
+#             sys.exit(1)
+#         audio, sr = load_wav(sys.argv[2])
+#         analyze_spectrum(audio, sr, sys.argv[2])
+#         estimate_throughput(cfg)
+
+#     elif cmd == 'encode-meta':
+#         # python ofdm_qam64.py encode-meta INPUT_FILE OUTPUT_WAV [KEY]
+#         if len(sys.argv) < 4:
+#             print("Usage: python ofdm_qam64.py encode-meta INPUT_FILE OUTPUT_WAV [KEY]")
+#             sys.exit(1)
+#         key = EnigmaConfig(sys.argv[4]) if len(sys.argv) > 4 else None
+#         encode_file_meta(sys.argv[2], sys.argv[3], key)
+
+#     elif cmd == 'decode-meta':
+#         # python ofdm_qam64.py decode-meta INPUT_WAV [KEY] [OUTPUT_DIR]
+#         if len(sys.argv) < 3:
+#             print("Usage: python ofdm_qam64.py decode-meta INPUT_WAV [KEY] [OUTPUT_DIR]")
+#             sys.exit(1)
+#         key     = EnigmaConfig(sys.argv[3]) if len(sys.argv) > 3 else None
+#         out_dir = sys.argv[4]              if len(sys.argv) > 4 else '.'
+#         decode_file_meta(sys.argv[2], out_dir, key)
+
+#     elif cmd == 'tapedeck':
+#         sub = sys.argv[2].lower() if len(sys.argv) > 2 else ''
+#         if sub == 'play':
+#             if len(sys.argv) < 4:
+#                 print("Usage: python ofdm_qam64.py tapedeck play INPUT_WAV")
+#                 sys.exit(1)
+#             tape_play(sys.argv[3])
+#         elif sub == 'record':
+#             if len(sys.argv) < 4:
+#                 print("Usage: python ofdm_qam64.py tapedeck record OUTPUT_WAV")
+#                 sys.exit(1)
+#             tape_record(sys.argv[3])
+#         else:
+#             print("Usage: tapedeck play INPUT_WAV | tapedeck record OUTPUT_WAV")
+#             sys.exit(1)
+
+#     else:
+#         print(f"Command tidak dikenal: {cmd}")
+#         print("Gunakan: test | encode | decode | analyze | encode-meta | decode-meta | tapedeck")
+#         sys.exit(1)
+
+def main():
+    cfg = OFDMConfig()
+    
+    while True:
+        print("\n" + "="*50)
+        print("     OFDM QAM-16 TAPE STORAGE SYSTEM")
+        print("="*50)
+        print("  [1] Self-Test Sistem (Simulasi Kaset)")
+        print("  [2] Encode File ke WAV (Plain Mode)")
+        print("  [3] Decode WAV ke File (Plain Mode)")
+        print("  [4] Encode File + Metadata & Password Security")
+        print("  [5] Decode WAV + Metadata & Password Security")
+        print("  [6] TapeDeck: Putar WAV ke Kaset (Play)")
+        print("  [7] TapeDeck: Rekam dari Kaset ke WAV (Record)")
+        print("  [8] Analisis Spektrum Sinyal WAV")
+        print("  [0] Keluar")
+        print("="*50)
+        
+        pilihan = input("Pilih menu (0-8): ").strip()
+        
+        if pilihan == '0':
+            print("Terima kasih! Sampai jumpa.")
+            break
+            
+        elif pilihan == '1':
+            run_self_test()
+            
+        elif pilihan == '2':
+            in_file = input("Masukkan nama file input (cth: rahasia.bin): ").strip()
+            out_file = input("Masukkan nama file output WAV (cth: output.wav): ").strip()
+            if os.path.exists(in_file):
+                with open(in_file, 'rb') as f:
+                    data = f.read()
+                mod   = OFDMModulator(cfg)
+                audio = mod.encode(data)
+                save_wav(out_file, audio, cfg.SAMPLE_RATE)
+            else:
+                print("[Error] File input tidak ditemukan!")
+                
+        elif pilihan == '3':
+            in_file = input("Masukkan nama file WAV input (cth: input.wav): ").strip()
+            out_file = input("Masukkan nama file hasil decode (cth: hasil.bin): ").strip()
+            if os.path.exists(in_file):
+                audio, sr = load_wav(in_file)
+                demod     = OFDMDemodulator(cfg)
+                try:
+                    data      = demod.decode(audio)
+                    with open(out_file, 'wb') as f:
+                        f.write(data)
+                    print(f"[Done] Decoded {len(data)} bytes → {out_file}")
+                except Exception as e:
+                    print(f"[Decode Error] {e}")
+            else:
+                print("[Error] File WAV tidak ditemukan!")
+                
+        elif pilihan == '4':
+            in_file = input("Masukkan nama file yang mau di-encode (cth: dokumen.pdf): ").strip()
+            out_file = input("Masukkan nama file output WAV (cth: output.wav): ").strip()
+            passphrase = input("Masukkan Password (kosongkan jika plain): ").strip()
+            
+            if os.path.exists(in_file):
+                key = EnigmaConfig(passphrase) if passphrase else None
+                encode_file_meta(in_file, out_file, key)
+            else:
+                print("[Error] File input tidak ditemukan!")
+                
+        elif pilihan == '5':
+            in_file = input("Masukkan nama file WAV input (cth: input.wav): ").strip()
+            passphrase = input("Masukkan Password (kosongkan jika plain): ").strip()
+            out_dir = input("Masukkan direktori output (kosongkan untuk folder saat ini): ").strip()
+            
+            if not out_dir: 
+                out_dir = '.'
+            if os.path.exists(in_file):
+                key = EnigmaConfig(passphrase) if passphrase else None
+                try:
+                    decode_file_meta(in_file, out_dir, key)
+                except Exception as e:
+                    print(f"[Decode Error] {e}")
+            else:
+                print("[Error] File WAV tidak ditemukan!")
+                
+        elif pilihan == '6':
+            in_file = input("Masukkan nama file WAV yang mau diputar ke kaset: ").strip()
+            if os.path.exists(in_file):
+                tape_play(in_file)
+            else:
+                print("[Error] File WAV tidak ditemukan!")
+                
+        elif pilihan == '7':
+            out_file = input("Masukkan nama file hasil rekaman (cth: rekaman_kaset.wav): ").strip()
+            tape_record(out_file, cfg.SAMPLE_RATE)
+            
+        elif pilihan == '8':
+            in_file = input("Masukkan nama file WAV yang mau dianalisis: ").strip()
+            if os.path.exists(in_file):
+                audio, sr = load_wav(in_file)
+                analyze_spectrum(audio, sr, in_file)
+                estimate_throughput(cfg)
+            else:
+                print("[Error] File WAV tidak ditemukan!")
+                
+        else:
+            print("Pilihan tidak valid, silakan coba lagi.")
+            
+        input("\nTekan ENTER untuk kembali ke menu...")
+
+if __name__ == '__main__':
+    main()

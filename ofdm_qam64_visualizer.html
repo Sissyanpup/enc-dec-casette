@@ -1,0 +1,418 @@
+
+<style>
+  .tab-btn { background: none; border: 0.5px solid var(--color-border-tertiary); border-radius: var(--border-radius-md); padding: 6px 14px; font-size: 13px; color: var(--color-text-secondary); cursor: pointer; transition: all .15s; }
+  .tab-btn.active { background: var(--color-background-secondary); color: var(--color-text-primary); border-color: var(--color-border-primary); font-weight: 500; }
+  .tab-btn:hover:not(.active) { background: var(--color-background-secondary); }
+  .panel { display: none; } .panel.active { display: block; }
+  .stat { background: var(--color-background-secondary); border-radius: var(--border-radius-md); padding: 10px 14px; text-align: center; }
+  .stat-val { font-size: 22px; font-weight: 500; color: var(--color-text-primary); }
+  .stat-lbl { font-size: 12px; color: var(--color-text-secondary); margin-top: 2px; }
+  @keyframes pulse-dot { 0%,100%{opacity:1} 50%{opacity:.3} }
+</style>
+<h2 class="sr-only">Visualizer interaktif OFDM QAM-64 untuk penyimpanan kaset pita</h2>
+
+<div style="display:flex;gap:8px;margin-bottom:20px;flex-wrap:wrap">
+  <button class="tab-btn active" onclick="switchTab('konstelasi',this)">Konstelasi QAM-64</button>
+  <button class="tab-btn" onclick="switchTab('spektrum',this)">Spektrum OFDM</button>
+  <button class="tab-btn" onclick="switchTab('pipeline',this)">Pipeline Encode</button>
+  <button class="tab-btn" onclick="switchTab('estimasi',this)">Estimasi Kapasitas</button>
+</div>
+
+<!-- Tab 1: Konstelasi QAM-64 -->
+<div id="tab-konstelasi" class="panel active">
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px">
+    <div class="stat"><div class="stat-val">64</div><div class="stat-lbl">titik konstelasi</div></div>
+    <div class="stat"><div class="stat-val">6</div><div class="stat-lbl">bit per simbol</div></div>
+  </div>
+  <div style="font-size:13px;color:var(--color-text-secondary);margin-bottom:10px">Hover titik untuk lihat nilai Gray code. Geser slider SNR untuk simulasi noise.</div>
+  <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;font-size:13px;color:var(--color-text-secondary)">
+    <span>SNR</span>
+    <input type="range" id="snr-slider" min="5" max="40" value="30" style="flex:1" oninput="updateNoise(this.value)">
+    <span id="snr-val" style="min-width:36px;font-weight:500;color:var(--color-text-primary)">30 dB</span>
+  </div>
+  <canvas id="qam-canvas" width="620" height="320" style="width:100%;border:0.5px solid var(--color-border-tertiary);border-radius:var(--border-radius-md)"></canvas>
+  <div id="qam-info" style="font-size:12px;color:var(--color-text-secondary);margin-top:6px;min-height:18px">— hover titik untuk detail —</div>
+</div>
+
+<!-- Tab 2: Spektrum OFDM -->
+<div id="tab-spektrum" class="panel">
+  <div style="font-size:13px;color:var(--color-text-secondary);margin-bottom:14px">Distribusi subcarrier pada rentang frekuensi 300 Hz – 14.700 Hz. Warna menunjukkan level QAM adaptif per band.</div>
+  <canvas id="spec-canvas" width="620" height="300" style="width:100%;border:0.5px solid var(--color-border-tertiary);border-radius:var(--border-radius-md)"></canvas>
+  <div style="display:flex;gap:16px;margin-top:10px;font-size:12px;color:var(--color-text-secondary);flex-wrap:wrap">
+    <span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#1D9E75;margin-right:4px"></span>QAM-256 (8 bit) — SNR &gt;30dB</span>
+    <span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#3B8BD4;margin-right:4px"></span>QAM-64 (6 bit) — SNR &gt;24dB</span>
+    <span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#EF9F27;margin-right:4px"></span>QAM-16 (4 bit) — SNR &gt;18dB</span>
+    <span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#E24B4A;margin-right:4px"></span>QPSK (2 bit) — tepi</span>
+  </div>
+</div>
+
+<!-- Tab 3: Pipeline Encode -->
+<div id="tab-pipeline" class="panel">
+  <div style="font-size:13px;color:var(--color-text-secondary);margin-bottom:16px">Klik setiap stage untuk detail. Tombol "Jalankan" simulasi aliran data.</div>
+  <div id="pipeline-stages" style="display:flex;flex-direction:column;gap:10px"></div>
+  <button onclick="runPipeline()" style="margin-top:16px;padding:8px 20px;font-size:13px">Jalankan simulasi ↗</button>
+  <div id="pipeline-log" style="margin-top:12px;font-family:var(--font-mono);font-size:12px;color:var(--color-text-secondary);background:var(--color-background-secondary);border-radius:var(--border-radius-md);padding:10px;min-height:80px;max-height:180px;overflow-y:auto;white-space:pre-line"></div>
+</div>
+
+<!-- Tab 4: Estimasi Kapasitas -->
+<div id="tab-estimasi" class="panel">
+  <div style="font-size:13px;color:var(--color-text-secondary);margin-bottom:14px">Sesuaikan parameter untuk lihat estimasi kapasitas realtime.</div>
+  <div style="display:grid;gap:10px;margin-bottom:16px">
+    <div style="display:flex;align-items:center;gap:10px;font-size:13px">
+      <span style="min-width:140px;color:var(--color-text-secondary)">Subcarrier spacing</span>
+      <input type="range" id="sc-spacing" min="50" max="150" value="75" style="flex:1" oninput="calcCapacity()">
+      <span id="sc-spacing-val" style="min-width:50px;font-weight:500;color:var(--color-text-primary)">75 Hz</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;font-size:13px">
+      <span style="min-width:140px;color:var(--color-text-secondary)">Cyclic prefix ratio</span>
+      <input type="range" id="cp-ratio" min="5" max="25" value="12" step="1" style="flex:1" oninput="calcCapacity()">
+      <span id="cp-ratio-val" style="min-width:50px;font-weight:500;color:var(--color-text-primary)">12.5%</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;font-size:13px">
+      <span style="min-width:140px;color:var(--color-text-secondary)">QAM order</span>
+      <select id="qam-order" onchange="calcCapacity()" style="flex:1;padding:4px 8px;font-size:13px">
+        <option value="4">QPSK (2 bit)</option>
+        <option value="16">QAM-16 (4 bit)</option>
+        <option value="64" selected>QAM-64 (6 bit)</option>
+        <option value="256">QAM-256 (8 bit)</option>
+      </select>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;font-size:13px">
+      <span style="min-width:140px;color:var(--color-text-secondary)">ECC overhead</span>
+      <input type="range" id="ecc-rate" min="50" max="95" value="75" style="flex:1" oninput="calcCapacity()">
+      <span id="ecc-rate-val" style="min-width:50px;font-weight:500;color:var(--color-text-primary)">75%</span>
+    </div>
+  </div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:16px">
+    <div class="stat"><div class="stat-val" id="r-nsc">196</div><div class="stat-lbl">subcarrier</div></div>
+    <div class="stat"><div class="stat-val" id="r-raw">--</div><div class="stat-lbl">raw kbps</div></div>
+    <div class="stat"><div class="stat-val" id="r-net">--</div><div class="stat-lbl">net kbps</div></div>
+    <div class="stat"><div class="stat-val" id="r-cap">--</div><div class="stat-lbl">MB / 90 menit</div></div>
+  </div>
+  <canvas id="cap-chart" width="620" height="180" style="width:100%;border:0.5px solid var(--color-border-tertiary);border-radius:var(--border-radius-md)"></canvas>
+</div>
+
+<script>
+const isDark = matchMedia('(prefers-color-scheme: dark)').matches;
+const fg = isDark ? 'rgba(255,255,255,0.8)' : 'rgba(0,0,0,0.8)';
+const fg2 = isDark ? 'rgba(255,255,255,0.35)' : 'rgba(0,0,0,0.35)';
+const bg2 = isDark ? '#2a2a28' : '#f5f4f0';
+
+function switchTab(name, btn) {
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-'+name).classList.add('active');
+  btn.classList.add('active');
+  if (name==='spektrum') drawSpectrum();
+  if (name==='pipeline') initPipeline();
+  if (name==='estimasi') { calcCapacity(); drawCapChart(); }
+}
+
+// ── QAM-64 Constellation ──
+const QAM_CANVAS = document.getElementById('qam-canvas');
+const QAM_CTX = QAM_CANVAS.getContext('2d');
+let snrDb = 30, noiseArr = [];
+
+function grayCode(n) { return n ^ (n >> 1); }
+function buildConst() {
+  const pts = [], lvl = [-7,-5,-3,-1,1,3,5,7];
+  for(let i=0;i<8;i++) for(let j=0;j<8;j++) {
+    const gi=grayCode(i), gj=grayCode(j);
+    pts[gi*8+gj] = {i: lvl[i], q: lvl[j], idx: gi*8+gj};
+  }
+  return pts;
+}
+const CONST = buildConst();
+const scale_c = 1/Math.sqrt(42);
+
+function drawQAM(snr) {
+  const W=QAM_CANVAS.width, H=QAM_CANVAS.height;
+  QAM_CTX.clearRect(0,0,W,H);
+  const cx=W/2, cy=H/2, cellW=(W-60)/(8*2), cellH=(H-60)/(8*2);
+  const step = Math.min(cellW,cellH)*0.88;
+  const noiseSig = 1/(Math.pow(10,snr/20)*8);
+
+  // Grid
+  QAM_CTX.strokeStyle = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)';
+  QAM_CTX.lineWidth=0.5;
+  for(let x=-8;x<=8;x+=2){QAM_CTX.beginPath();QAM_CTX.moveTo(cx+x*step,30);QAM_CTX.lineTo(cx+x*step,H-30);QAM_CTX.stroke();}
+  for(let y=-8;y<=8;y+=2){QAM_CTX.beginPath();QAM_CTX.moveTo(30,cy+y*step);QAM_CTX.lineTo(W-30,cy+y*step);QAM_CTX.stroke();}
+
+  // Axes
+  QAM_CTX.strokeStyle = isDark ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.2)';
+  QAM_CTX.lineWidth=1;
+  QAM_CTX.beginPath();QAM_CTX.moveTo(cx,20);QAM_CTX.lineTo(cx,H-20);QAM_CTX.stroke();
+  QAM_CTX.beginPath();QAM_CTX.moveTo(20,cy);QAM_CTX.lineTo(W-20,cy);QAM_CTX.stroke();
+
+  // Axis labels
+  QAM_CTX.font='11px var(--font-sans,sans-serif)';QAM_CTX.fillStyle=fg2;QAM_CTX.textAlign='center';
+  QAM_CTX.fillText('I',W-12,cy+4);QAM_CTX.fillText('Q',cx,14);
+
+  // Noise cloud + ideal points
+  noiseArr = [];
+  for(let k=0;k<CONST.length;k++) {
+    const p = CONST[k];
+    const px = cx + p.i*step, py = cy - p.q*step;
+    if(snr < 35) {
+      for(let n=0;n<6;n++){
+        const nx=px+(Math.random()-0.5)*noiseSig*step*60;
+        const ny=py+(Math.random()-0.5)*noiseSig*step*60;
+        noiseArr.push({x:nx,y:ny,idx:k});
+        QAM_CTX.beginPath();QAM_CTX.arc(nx,ny,1.2,0,Math.PI*2);
+        QAM_CTX.fillStyle=isDark?'rgba(59,139,212,0.18)':'rgba(59,139,212,0.12)';
+        QAM_CTX.fill();
+      }
+    }
+    // Ideal dot
+    QAM_CTX.beginPath();QAM_CTX.arc(px,py,4,0,Math.PI*2);
+    QAM_CTX.fillStyle='#3B8BD4';QAM_CTX.fill();
+    QAM_CTX.strokeStyle='rgba(0,0,0,0.3)';QAM_CTX.lineWidth=0.5;QAM_CTX.stroke();
+  }
+}
+
+function updateNoise(v) {
+  snrDb=+v; document.getElementById('snr-val').textContent=v+' dB';
+  drawQAM(snrDb);
+}
+
+QAM_CANVAS.addEventListener('mousemove', (e)=>{
+  const r=QAM_CANVAS.getBoundingClientRect();
+  const mx=(e.clientX-r.left)*(QAM_CANVAS.width/r.width);
+  const my=(e.clientY-r.top)*(QAM_CANVAS.height/r.height);
+  const cx=QAM_CANVAS.width/2, cy=QAM_CANVAS.height/2;
+  const step=Math.min((QAM_CANVAS.width-60)/16,(QAM_CANVAS.height-60)/16)*0.88;
+  let best=null, bd=999;
+  for(let k=0;k<CONST.length;k++){
+    const p=CONST[k];
+    const px=cx+p.i*step, py=cy-p.q*step;
+    const d=Math.hypot(mx-px,my-py);
+    if(d<bd){bd=d;best=k;}
+  }
+  if(bd<18 && best!==null) {
+    const p=CONST[best];
+    document.getElementById('qam-info').textContent=
+      `Simbol #${best} | I=${p.i} Q=${p.q} | Gray: ${best.toString(2).padStart(6,'0')} | Bits: ${best.toString(2).padStart(6,'0')}`;
+  } else {
+    document.getElementById('qam-info').textContent='— hover titik untuk detail —';
+  }
+});
+
+drawQAM(30);
+
+// ── Spectrum ──
+function drawSpectrum() {
+  const canvas=document.getElementById('spec-canvas');
+  const ctx=canvas.getContext('2d');
+  const W=canvas.width, H=canvas.height;
+  ctx.clearRect(0,0,W,H);
+
+  const BANDS = [
+    {fl:300,  fh:500,   qam:4,   color:'#E24B4A', label:'QPSK'},
+    {fl:500,  fh:3000,  qam:8,   color:'#1D9E75', label:'QAM-256'},
+    {fl:3000, fh:8000,  qam:8,   color:'#1D9E75', label:'QAM-256'},
+    {fl:8000, fh:12000, qam:6,   color:'#3B8BD4', label:'QAM-64'},
+    {fl:12000,fh:14700, qam:4,   color:'#EF9F27', label:'QAM-16'},
+  ];
+
+  const FMIN=300, FMAX=14700, pad=50;
+  const fw=W-pad*2;
+
+  // Freq to x
+  const f2x = f => pad + (Math.log(f)-Math.log(FMIN))/(Math.log(FMAX)-Math.log(FMIN))*fw;
+
+  // Draw bands
+  BANDS.forEach(b => {
+    const x1=f2x(b.fl), x2=f2x(b.fh);
+    const bh = (b.qam/8) * (H-80);
+    ctx.fillStyle = b.color + (isDark?'55':'44');
+    ctx.fillRect(x1, H-30-bh, x2-x1, bh);
+    ctx.strokeStyle = b.color;
+    ctx.lineWidth=1;
+    ctx.strokeRect(x1, H-30-bh, x2-x1, bh);
+    // Label
+    if(x2-x1 > 40) {
+      ctx.font='11px var(--font-sans,sans-serif)';
+      ctx.fillStyle=b.color;
+      ctx.textAlign='center';
+      ctx.fillText(b.label, (x1+x2)/2, H-30-bh-6);
+    }
+  });
+
+  // Subcarrier ticks (every 75Hz)
+  const SC_SPACING=75;
+  for(let f=300;f<=14700;f+=SC_SPACING) {
+    const x=f2x(f);
+    ctx.strokeStyle=isDark?'rgba(255,255,255,0.12)':'rgba(0,0,0,0.10)';
+    ctx.lineWidth=0.5;
+    ctx.beginPath();ctx.moveTo(x,H-30);ctx.lineTo(x,H-35);ctx.stroke();
+  }
+
+  // Freq axis labels
+  ctx.font='11px var(--font-sans,sans-serif)';
+  ctx.fillStyle=fg2; ctx.textAlign='center';
+  [300,500,1000,2000,4000,8000,12000,14700].forEach(f=>{
+    const x=f2x(f);
+    const lbl=f>=1000?(f/1000)+'k':f;
+    ctx.fillText(lbl, x, H-12);
+  });
+  ctx.fillStyle=fg2;ctx.textAlign='right';
+  ctx.fillText('Hz', W-4, H-12);
+
+  // Y axis labels
+  ctx.textAlign='right';
+  [2,4,6,8].forEach(bits=>{
+    const y=H-30-(bits/8)*(H-80);
+    ctx.fillStyle=fg2;ctx.fillText(bits+' bit', pad-4, y+4);
+    ctx.strokeStyle=isDark?'rgba(255,255,255,0.05)':'rgba(0,0,0,0.05)';
+    ctx.lineWidth=0.5;
+    ctx.beginPath();ctx.moveTo(pad,y);ctx.lineTo(W-pad,y);ctx.stroke();
+  });
+
+  // SNR profile curve
+  ctx.beginPath();
+  ctx.strokeStyle='#888';ctx.lineWidth=1.5;ctx.setLineDash([4,3]);
+  for(let f=300;f<=14700;f+=100) {
+    const x=f2x(f);
+    // Approximate SNR profile: high in mid, low at edges
+    const mid=4000, spread=5000;
+    const snr_norm = Math.exp(-0.5*Math.pow((f-mid)/spread,2));
+    const y=H-30-(0.15+snr_norm*0.8)*(H-80);
+    f===300 ? ctx.moveTo(x,y) : ctx.lineTo(x,y);
+  }
+  ctx.stroke();ctx.setLineDash([]);
+  ctx.font='11px var(--font-sans,sans-serif)';ctx.fillStyle=fg2;
+  ctx.textAlign='left';ctx.fillText('SNR profile', f2x(6000), H-30-0.75*(H-80)-8);
+}
+
+// ── Pipeline ──
+const STAGES = [
+  {name:'Raw data', desc:'Input bytes dari file atau stream', color:'#888780', detail:'Data input bisa berupa file apapun. Tahap ini menghitung panjang asli untuk header.'},
+  {name:'Header', desc:'4 byte panjang data (big-endian)', color:'#3B8BD4', detail:'struct.pack(">I", len(data)) — header 4 byte untuk mengetahui panjang saat decode.'},
+  {name:'ECC encode', desc:'Block parity 15+5 byte (rate 0.75)', color:'#1D9E75', detail:'Setiap 15 byte data ditambah 5 byte parity XOR. Rate efisiensi = 75%.'},
+  {name:'Bit convert', desc:'Bytes → bit array (np.unpackbits)', color:'#EF9F27', detail:'np.unpackbits() mengubah bytes menjadi array 0/1. Pad ke kelipatan 6 untuk QAM-64.'},
+  {name:'QAM-64 mod', desc:'6 bit → 1 simbol kompleks', color:'#E8593C', detail:'Gray-coded QAM-64: setiap 6 bit dipetakan ke satu titik konstelasi I+jQ.'},
+  {name:'IFFT / OFDM', desc:'N simbol → 1 symbol OFDM + CP', color:'#534AB7', detail:'IFFT mengubah subcarrier ke domain waktu. Cyclic prefix 12.5% ditambahkan di depan.'},
+  {name:'WAV output', desc:'Float32 → int16 WAV file', color:'#993556', detail:'Audio dinormalisasi ke 0.7 amplitudo untuk headroom tape. Disimpan 44100 Hz / 16-bit.'},
+];
+
+function initPipeline() {
+  const cont=document.getElementById('pipeline-stages');
+  cont.innerHTML='';
+  STAGES.forEach((s,i)=>{
+    const div=document.createElement('div');
+    div.style.cssText=`display:flex;align-items:center;gap:10px;padding:8px 12px;border:0.5px solid var(--color-border-tertiary);border-radius:var(--border-radius-md);cursor:pointer;transition:.15s`;
+    div.id='stage-'+i;
+    div.innerHTML=`
+      <div style="width:10px;height:10px;border-radius:50%;background:${s.color};flex-shrink:0" id="dot-${i}"></div>
+      <div style="flex:1">
+        <div style="font-size:13px;font-weight:500;color:var(--color-text-primary)">${s.name}</div>
+        <div style="font-size:12px;color:var(--color-text-secondary)">${s.desc}</div>
+      </div>
+      <span style="font-size:11px;color:var(--color-text-secondary);font-family:var(--font-mono)">${i+1}/${STAGES.length}</span>
+    `;
+    div.addEventListener('click',()=>showDetail(i));
+    cont.appendChild(div);
+  });
+}
+
+function showDetail(i) {
+  const log=document.getElementById('pipeline-log');
+  const s=STAGES[i];
+  log.textContent=`[${s.name}]\n${s.detail}`;
+}
+
+function runPipeline() {
+  const log=document.getElementById('pipeline-log');
+  log.textContent='';
+  let step=0;
+  const msgs=[
+    '[Raw data] Baca 108 bytes input...',
+    '[Header] Tambah header 4 bytes: \\x00\\x00\\x00\\x6C',
+    '[ECC] Encode 112 bytes → 150 bytes (overhead +34%)',
+    '[Bits] Unpack 150 bytes → 1200 bits, pad → 1200 bits',
+    '[QAM-64] 1200 bits → 200 simbol kompleks',
+    '[OFDM] 200 simbol → 4 frame OFDM (196 subcarrier/frame)',
+    '[WAV] Encode preamble + 4 frame → 22.400 sampel (0.51 detik)',
+    '[Done] Output: 44.800 bytes WAV ✓',
+  ];
+  const interval=setInterval(()=>{
+    if(step<msgs.length) {
+      log.textContent+=msgs[step]+'\n';
+      log.scrollTop=log.scrollHeight;
+      const dot=document.getElementById('dot-'+step);
+      if(dot){dot.style.animation='pulse-dot 0.4s ease';setTimeout(()=>{dot.style.animation='';},400);}
+      step++;
+    } else { clearInterval(interval); }
+  }, 350);
+}
+
+// ── Capacity Calculator ──
+function calcCapacity() {
+  const spacing=+document.getElementById('sc-spacing').value;
+  const cpRatio=+document.getElementById('cp-ratio').value/100;
+  const qamOrder=+document.getElementById('qam-order').value;
+  const eccRate=+document.getElementById('ecc-rate').value/100;
+
+  document.getElementById('sc-spacing-val').textContent=spacing+' Hz';
+  document.getElementById('cp-ratio-val').textContent=(cpRatio*100).toFixed(1)+'%';
+  document.getElementById('ecc-rate-val').textContent=Math.round(eccRate*100)+'%';
+
+  const bitsPerSC = Math.log2(qamOrder);
+  const nSC = Math.floor((14700-300)/spacing);
+  const symDur = 1/spacing;
+  const fullDur = symDur*(1+cpRatio);
+  const symsPerSec = 1/fullDur;
+  const rawBps = nSC * bitsPerSC * symsPerSec;
+  const netBps = rawBps * eccRate;
+  const capMB = netBps * 5400 / 8 / 1024 / 1024;
+
+  document.getElementById('r-nsc').textContent=nSC;
+  document.getElementById('r-raw').textContent=(rawBps/1000).toFixed(1);
+  document.getElementById('r-net').textContent=(netBps/1000).toFixed(1);
+  document.getElementById('r-cap').textContent=capMB.toFixed(1);
+
+  drawCapChart();
+}
+
+function drawCapChart() {
+  const canvas=document.getElementById('cap-chart');
+  const ctx=canvas.getContext('2d');
+  const W=canvas.width, H=canvas.height;
+  ctx.clearRect(0,0,W,H);
+
+  const spacing=+document.getElementById('sc-spacing').value;
+  const cpRatio=+document.getElementById('cp-ratio').value/100;
+  const eccRate=+document.getElementById('ecc-rate').value/100;
+  const qams=[{o:4,l:'QPSK'},{o:16,l:'QAM-16'},{o:64,l:'QAM-64'},{o:256,l:'QAM-256'}];
+  const colors=['#E24B4A','#EF9F27','#3B8BD4','#1D9E75'];
+  const nSC=Math.floor((14700-300)/spacing);
+  const symDur=1/spacing;
+  const fullDur=symDur*(1+cpRatio);
+  const symsPerSec=1/fullDur;
+  const caps=qams.map(q=>Math.log2(q.o)*nSC*symsPerSec*eccRate*5400/8/1024/1024);
+  const maxCap=Math.max(...caps);
+
+  const pad=50, barW=(W-pad*2)/qams.length;
+  const selected=+document.getElementById('qam-order').value;
+
+  qams.forEach((q,i)=>{
+    const bh=((caps[i]/maxCap)*(H-60));
+    const x=pad+i*barW+barW*0.15, bw=barW*0.7;
+    const y=H-30-bh;
+    ctx.fillStyle=colors[i]+(q.o===selected?'ff':'66');
+    ctx.fillRect(x,y,bw,bh);
+    if(q.o===selected){ctx.strokeStyle=colors[i];ctx.lineWidth=1.5;ctx.strokeRect(x,y,bw,bh);}
+    ctx.font='11px var(--font-sans,sans-serif)';
+    ctx.fillStyle=fg2;ctx.textAlign='center';
+    ctx.fillText(q.l, x+bw/2, H-12);
+    ctx.fillStyle=colors[i];
+    ctx.fillText(caps[i].toFixed(1)+' MB', x+bw/2, y-6);
+  });
+
+  // Y axis
+  ctx.font='11px var(--font-sans,sans-serif)';ctx.fillStyle=fg2;ctx.textAlign='right';
+  ctx.fillText('MB', 44, 16);
+}
+
+calcCapacity();
+</script>
